@@ -45,8 +45,9 @@ export WIKI_API_URL=http://localhost:8880/api.php   # "Digital Twin Descriptor"
 ### Authentication (protected pages)
 
 To read pages that require login, set `WIKI_USERNAME` / `WIKI_PASSWORD`. The
-server logs in once and reuses the session for every request, so protected
-pages become readable.
+server logs in and reuses the session across requests, automatically
+re-authenticating if the MediaWiki session expires, so protected pages stay
+readable in long-lived sessions.
 
 Use a **bot password**, not your real account password:
 

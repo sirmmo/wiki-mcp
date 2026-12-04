@@ -51,11 +51,16 @@ def _strip_html(text: str) -> str:
     return html.unescape(_TAG_RE.sub("", text or "")).strip()
 
 
+_SESSION_EXPIRED_CODES = frozenset(
+    {"readapidenied", "assertuserfailed", "assertbotfailed", "notloggedin"}
+)
+
 # A single shared client keeps the login session (cookies) across requests,
 # so once we authenticate, every subsequent read is authenticated too.
 _client: httpx.AsyncClient | None = None
 _login_lock = asyncio.Lock()
 _logged_in = False
+_session_gen = 0
 
 
 async def _get_client() -> httpx.AsyncClient:
@@ -77,14 +82,26 @@ def _check(data: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-async def _login(client: httpx.AsyncClient) -> None:
-    """Log in with a bot password (once) so protected pages become readable."""
-    global _logged_in
-    if _logged_in or not (USERNAME and PASSWORD):
-        return
+async def _login(
+    client: httpx.AsyncClient,
+    *,
+    force: bool = False,
+    failed_gen: int | None = None,
+) -> int:
+    """Log in with a bot password so protected pages become readable."""
+    global _logged_in, _session_gen
+    if not (USERNAME and PASSWORD):
+        return _session_gen
+    if _logged_in and not force:
+        return _session_gen
     async with _login_lock:
-        if _logged_in:  # another coroutine logged in while we waited
-            return
+        if not force and _logged_in:
+            return _session_gen
+        if force and failed_gen is not None and _session_gen != failed_gen:
+            return _session_gen
+        if force:
+            _logged_in = False
+            client.cookies.clear()
         # 1. Fetch a login token (stored in the shared cookie jar).
         resp = await client.get(
             API_URL,
@@ -116,16 +133,34 @@ async def _login(client: httpx.AsyncClient) -> None:
             reason = result.get("reason") or result.get("result") or "unknown error"
             raise RuntimeError(f"Wiki login failed for {USERNAME!r}: {reason}")
         _logged_in = True
+        _session_gen += 1
+        return _session_gen
 
 
 async def _api(params: dict[str, Any]) -> dict[str, Any]:
     """Call the MediaWiki Action API (logging in first if credentials are set)."""
     client = await _get_client()
-    await _login(client)
+    authenticated = bool(USERNAME and PASSWORD)
+    gen = await _login(client)
     query = {"format": "json", "formatversion": "2", **params}
+    if authenticated:
+        query.setdefault("assert", "user")
+
     resp = await client.get(API_URL, params=query)
     resp.raise_for_status()
-    return _check(resp.json())
+    data = resp.json()
+
+    if (
+        authenticated
+        and isinstance(data, dict)
+        and data.get("error", {}).get("code") in _SESSION_EXPIRED_CODES
+    ):
+        await _login(client, force=True, failed_gen=gen)
+        resp = await client.get(API_URL, params=query)
+        resp.raise_for_status()
+        data = resp.json()
+
+    return _check(data)
 
 
 async def _raw_wikitext(title: str) -> str:
